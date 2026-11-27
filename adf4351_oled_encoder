@@ -1,0 +1,527 @@
+/*ESP32 DEV MODULE
+ADF4351 -> ESP32
+DATA     -> GPIO23
+CLK      -> GPIO18
+LE       -> GPIO5
+MUXOUT -> GPIO27
+
+OLED -> ESP32
+SDA  -> GPIO21
+SCL  -> GPIO22
+
+Encoder -> ESP32
+CLK      -> GPIO32
+DT       -> GPIO33
+SW       -> GPIO25
+VCC      -> 3.3V
+GND      -> GND */
+#include <SPI.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include "ADF4351.h"
+
+//=====================================================
+// OLED
+//=====================================================
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+Adafruit_SSD1306 display(
+  SCREEN_WIDTH,
+  SCREEN_HEIGHT,
+  &Wire,
+  -1);
+
+//=====================================================
+// ADF4351
+//=====================================================
+
+#define DATA_PIN 23
+#define CLK_PIN  18
+#define LE_PIN   5
+#define MUXOUT_PIN 27
+
+ADF4351 adf;
+
+//=====================================================
+// Rotary Encoder
+//=====================================================
+
+#define ENC_CLK 32
+#define ENC_DT  33
+#define ENC_SW  25
+
+//=====================================================
+// Preferences
+//=====================================================
+
+Preferences prefs;
+
+//=====================================================
+// Frequencies
+//=====================================================
+
+const uint64_t freqTable[] =
+{
+  92001910ULL,
+  184001952ULL,
+  222003001ULL,
+  902008788ULL,
+  1000010448ULL,
+  1104010448ULL,
+  1152011764ULL,
+  1296012000ULL,
+  2304023735ULL,
+  3456031830ULL
+};
+
+const char *freqNames[] =
+{
+  "92.000",
+  "184.000",
+  "222.000",
+  "902.000",
+  "1000.000",
+  "1104.000",
+  "1152.000",
+  "1296.000",
+  "2304.000",
+  "3456.000"
+};
+
+const uint8_t TOTAL_PRESETS =
+  sizeof(freqTable) /
+  sizeof(freqTable[0]);
+
+//=====================================================
+// Globals
+//=====================================================
+
+int currentPreset = 0;
+
+bool rfEnabled = true;
+uint8_t powerLevel = 3;
+
+
+
+
+
+bool buttonPressed = false;
+bool longPressHandled = false;
+
+unsigned long pressStart = 0;
+
+const unsigned long LONG_PRESS_MS = 2000;
+const unsigned long FACTORY_RESET_MS = 10000;
+
+bool settingsDirty = false;
+unsigned long lastChangeTime = 0;
+
+//=====================================================
+// Power Text
+//=====================================================
+
+const char* powerText(uint8_t p)
+{
+  switch (p)
+  {
+    case 0: return "-1.1dBm";
+    case 1: return "+1.5dBm";
+    case 2: return "+4.4dBm";
+    default: return "+7.5dBm";
+  }
+}
+
+//=====================================================
+// Preferences
+//=====================================================
+
+void saveSettings()
+{
+  prefs.putUChar("preset", currentPreset);
+  prefs.putBool("rf", rfEnabled);
+  prefs.putUChar("power", powerLevel);
+
+  Serial.println("Settings Saved");
+}
+
+void loadSettings()
+{
+  currentPreset =
+      prefs.getUChar("preset", 0);
+
+  rfEnabled =
+      prefs.getBool("rf", true);
+
+  powerLevel =
+      prefs.getUChar("power", 3);
+
+  if (currentPreset >= TOTAL_PRESETS)
+    currentPreset = 0;
+
+  if (powerLevel > 3)
+    powerLevel = 3;
+}
+
+//=====================================================
+// ADF Register Write
+//=====================================================
+
+void writeRegister(uint32_t value)
+{
+  digitalWrite(LE_PIN, LOW);
+
+  SPI.transfer((value >> 24) & 0xFF);
+  SPI.transfer((value >> 16) & 0xFF);
+  SPI.transfer((value >> 8) & 0xFF);
+  SPI.transfer(value & 0xFF);
+
+  digitalWrite(LE_PIN, HIGH);
+  delayMicroseconds(20);
+
+  digitalWrite(LE_PIN, LOW);
+  delayMicroseconds(20);
+}
+
+//=====================================================
+// OLED
+//=====================================================
+
+void updateDisplay(uint8_t preset)
+{
+  bool locked = digitalRead(MUXOUT_PIN);
+
+  display.clearDisplay();
+
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(2);
+  display.setCursor(0, 0);
+  display.print("ADF4351");
+
+  // Lock indicator in upper right
+
+  display.setTextSize(1);
+
+  display.setCursor(104, 4);
+  display.print(locked ? "L" : "U");
+
+  if (locked)
+  {
+    display.fillCircle(124, 8, 3, SSD1306_WHITE);
+  }
+  else
+  {
+    display.drawCircle(124, 8, 3, SSD1306_WHITE);
+  }
+
+  display.setTextSize(2);
+  display.setCursor(0, 24);
+
+  if (preset < TOTAL_PRESETS)
+    display.println(freqNames[preset]);
+  else
+    display.println("INVALID");
+
+  display.setTextSize(1);
+  display.setCursor(0, 54);
+
+  display.print(rfEnabled ? "ON " : "OFF ");
+  display.print(powerText(powerLevel));
+
+  display.display();
+
+}
+
+//=====================================================
+// Program Frequency
+//=====================================================
+
+void setFrequency(uint8_t preset)
+{
+  if (preset >= TOTAL_PRESETS)
+    return;
+
+  adf.setRfOutputEnable(
+      rfEnabled ? 1 : 0);
+
+  adf.setOutputPower(
+      powerLevel);
+
+  uint32_t regs[6];
+
+  if (!adf.calculateRegisters(
+          freqTable[preset],
+          regs))
+  {
+    Serial.println(
+        "ADF Calculation Failed");
+    return;
+  }
+
+  for (int i = 5; i >= 0; i--)
+  {
+    writeRegister(regs[i]);
+  }
+
+  Serial.print("Preset ");
+  Serial.print(preset);
+  Serial.print(" ");
+  Serial.print(freqNames[preset]);
+
+  Serial.print(" RF=");
+  Serial.print(
+      rfEnabled ? "ON" : "OFF");
+
+  Serial.print(" ");
+  Serial.println(
+      powerText(powerLevel));
+}
+//=====================================================
+// Encoder Decoder
+//=====================================================
+
+int8_t encoderAccum = 0;
+
+int8_t readEncoder()
+{
+  static uint8_t oldState = 0;
+
+  uint8_t newState = 0;
+
+  if (digitalRead(ENC_CLK))
+    newState |= 1;
+
+  if (digitalRead(ENC_DT))
+    newState |= 2;
+
+  uint8_t transition =
+      (oldState << 2) | newState;
+
+  oldState = newState;
+
+  switch (transition)
+{
+  case 0b0010:
+  case 0b1011:
+  case 0b1101:
+  case 0b0100:
+    return -1;
+
+  case 0b0001:
+  case 0b0111:
+  case 0b1110:
+  case 0b1000:
+    return 1;
+}
+
+  return 0;
+}
+//=====================================================
+// Setup
+//=====================================================
+
+void setup()
+{
+  Serial.begin(115200);
+
+  prefs.begin("adf4351", false);
+  pinMode(MUXOUT_PIN, INPUT);
+  pinMode(LE_PIN, OUTPUT);
+  digitalWrite(LE_PIN, LOW);
+
+  pinMode(ENC_CLK, INPUT_PULLUP);
+  pinMode(ENC_DT, INPUT_PULLUP);
+  pinMode(ENC_SW, INPUT_PULLUP);
+
+  
+
+  SPI.begin(
+      CLK_PIN,
+      -1,
+      DATA_PIN,
+      -1);
+
+  Wire.begin(21, 22);
+
+  if (!display.begin(
+          SSD1306_SWITCHCAPVCC,
+          0x3C))
+  {
+    while (1);
+  }
+
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setCursor(0,0);
+  display.println("BOOT");
+  display.display();
+
+  delay(1000);
+
+  // Use your actual reference frequency
+
+  adf.setRefFreqHz(10000000);
+  adf.setMuxout(6);   // Digital Lock Detect
+  adf.setMtld(1);     // Mute till lock
+
+  loadSettings();
+
+  setFrequency(currentPreset);
+
+  updateDisplay(currentPreset);
+
+  Serial.println("ADF4351 START");
+}
+
+
+
+void loop()
+{
+  //--------------------------------------------------
+  // Encoder
+  //--------------------------------------------------
+
+  int8_t move = readEncoder();
+
+  if (move != 0)
+  {
+    encoderAccum += move;
+
+    if (encoderAccum >= 8)
+    {
+      encoderAccum = 0;
+
+      currentPreset++;
+
+      if (currentPreset >= TOTAL_PRESETS)
+        currentPreset = 0;
+
+      setFrequency(currentPreset);
+      updateDisplay(currentPreset);
+
+      settingsDirty = true;
+      lastChangeTime = millis();
+    }
+
+    if (encoderAccum <= -8)
+    {
+      encoderAccum = 0;
+
+      if (currentPreset == 0)
+        currentPreset = TOTAL_PRESETS - 1;
+      else
+        currentPreset--;
+
+      setFrequency(currentPreset);
+      updateDisplay(currentPreset);
+
+      settingsDirty = true;
+      lastChangeTime = millis();
+    }
+  }
+
+  //--------------------------------------------------
+  // Pushbutton
+  //--------------------------------------------------
+
+  bool button =
+      (digitalRead(ENC_SW) == LOW);
+
+  if (button && !buttonPressed)
+  {
+    buttonPressed = true;
+    longPressHandled = false;
+    pressStart = millis();
+  }
+
+  //--------------------------------------------------
+  // Factory Reset
+  //--------------------------------------------------
+
+  if (buttonPressed &&
+      button &&
+      !longPressHandled &&
+      (millis() - pressStart >= FACTORY_RESET_MS))
+  {
+    prefs.clear();
+
+    currentPreset = 0;
+    powerLevel = 3;
+    rfEnabled = true;
+
+    setFrequency(currentPreset);
+    updateDisplay(currentPreset);
+
+    Serial.println("FACTORY RESET");
+
+    delay(1000);
+
+    ESP.restart();
+  }
+
+  //--------------------------------------------------
+  // Long Press
+  //--------------------------------------------------
+
+  else if (buttonPressed &&
+           button &&
+           !longPressHandled &&
+           (millis() - pressStart >= LONG_PRESS_MS))
+  {
+    longPressHandled = true;
+
+    powerLevel++;
+
+    if (powerLevel > 3)
+      powerLevel = 0;
+
+    setFrequency(currentPreset);
+    updateDisplay(currentPreset);
+
+    settingsDirty = true;
+    lastChangeTime = millis();
+
+    Serial.print("Power=");
+    Serial.println(powerText(powerLevel));
+  }
+
+  //--------------------------------------------------
+  // Short Press
+  //--------------------------------------------------
+
+  if (!button && buttonPressed)
+  {
+    if (!longPressHandled)
+    {
+      rfEnabled = !rfEnabled;
+
+      setFrequency(currentPreset);
+      updateDisplay(currentPreset);
+
+      settingsDirty = true;
+      lastChangeTime = millis();
+
+      Serial.print("RF ");
+      Serial.println(rfEnabled ? "ON" : "OFF");
+    }
+
+    buttonPressed = false;
+  }
+
+  //--------------------------------------------------
+  // Delayed Save
+  //--------------------------------------------------
+
+  if (settingsDirty &&
+      millis() - lastChangeTime > 1000)
+  {
+    saveSettings();
+    settingsDirty = false;
+  }
+
+  delay(2);
+}

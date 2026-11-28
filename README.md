@@ -1,4 +1,6 @@
 # ADF4351
+I have made up 2 files that will control the ADF4351, one as a VFO and the other as preset frequency’s using an ESP32. 
+
 ESP32 to ADF4351
 The right PLL math (for 10 MHz → 1 GHz or 3 GHz)
 

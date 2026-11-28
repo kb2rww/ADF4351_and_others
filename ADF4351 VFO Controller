@@ -1,0 +1,1101 @@
+/*
+=========================================================
+generated with the help of AI.
+ADF4351 VFO Controller
+
+ESP32 + ADF4351 + SSD1306 + Rotary Encoder
+
+Features
+
+- VFO tuning
+- 35 MHz to 4.4 GHz
+- Frequency wraparound
+- OLED display
+- Lock detect via MUXOUT
+- Step size selection
+- Output power control
+- Preferences save/restore
+- Factory reset
+
+Display Example
+
+2304.253735                 L ●
+
+100 kHz
+
++7.5dBm
+
+=========================================================
+
+ADF4351 Connections
+
+ADF4351      ESP32
+------------------------
+DATA     -> GPIO23
+CLK      -> GPIO18
+LE       -> GPIO5
+MUXOUT   -> GPIO27
+
+Reference Oscillator
+------------------------
+10 MHz
+
+=========================================================
+
+OLED Connections
+
+SSD1306      ESP32
+------------------------
+SDA      -> GPIO21
+SCL      -> GPIO22
+VCC      -> 3.3V
+GND      -> GND
+
+I2C Address
+------------------------
+0x3C
+
+=========================================================
+
+Rotary Encoder
+
+KY-040      ESP32
+------------------------
+CLK      -> GPIO32
+DT       -> GPIO33
+SW       -> GPIO25
+VCC      -> 3.3V
+GND      -> GND
+
+Recommended Debounce Hardware
+
+GPIO32 ---- CLK ---- 0.1uF ---- GND
+
+GPIO33 ---- DT ----- 0.1uF ---- GND
+
+=========================================================
+
+Stored In NVS
+
+Frequency
+Tuning Step Size
+Output Power Level
+
+Default Frequency
+
+1000.000000 MHz
+
+=========================================================
+*/
+
+#include <SPI.h>
+#include <Wire.h>
+#include <Preferences.h>
+
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+#include "ADF4351.h"
+
+
+
+//=====================================================
+// OLED
+//=====================================================
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+Adafruit_SSD1306 display(
+  SCREEN_WIDTH,
+  SCREEN_HEIGHT,
+  &Wire,
+  -1);
+
+
+
+//=====================================================
+// ADF4351 Connections
+//=====================================================
+
+#define DATA_PIN 23
+#define CLK_PIN 18
+#define LE_PIN 5
+#define MUXOUT_PIN 27
+
+ADF4351 adf;
+
+
+
+//=====================================================
+// Encoder
+//=====================================================
+
+#define ENC_CLK 32
+#define ENC_DT 33
+#define ENC_SW 25
+
+
+
+//=====================================================
+// Frequency Limits
+//=====================================================
+
+const uint64_t MIN_FREQ =
+  35000000ULL;  // 35 MHz
+
+const uint64_t MAX_FREQ =
+  4400000000ULL;  // 4.4 GHz
+
+const uint64_t DEFAULT_FREQ =
+  1000000000ULL;  // 1 GHz
+
+
+
+//=====================================================
+// Step Sizes
+//=====================================================
+
+const uint64_t stepTable[] = {
+  1000ULL,       // 1 kHz
+  10000ULL,      // 10 kHz
+  100000ULL,     // 100 kHz
+  1000000ULL,    // 1 MHz
+  10000000ULL,   // 10 MHz
+  100000000ULL,  // 100 MHz
+  1000000000ULL  // 1000 MHz
+};
+
+const char* stepText[] = {
+  "1 kHz",
+  "10 kHz",
+  "100 kHz",
+  "1 MHz",
+  "10 MHz",
+  "100 MHz",
+  "1000 MHz"
+};
+
+const uint8_t TOTAL_STEPS =
+  sizeof(stepTable) / sizeof(stepTable[0]);
+
+
+
+//=====================================================
+// Output Levels
+//=====================================================
+
+/*
+
+0 = OFF
+
+1 = -1.1 dBm
+
+2 = +1.5 dBm
+
+3 = +4.4 dBm
+
+4 = +7.5 dBm
+
+*/
+
+int8_t outputMode = 4;
+
+
+
+//=====================================================
+// Current Operating State
+//=====================================================
+
+uint64_t currentFrequency =
+  DEFAULT_FREQ;
+
+uint8_t stepIndex = 2;
+
+
+
+//=====================================================
+// Preferences
+//=====================================================
+
+Preferences prefs;
+
+
+
+//=====================================================
+// Encoder Decoder
+//=====================================================
+
+int8_t encoderAccum = 0;
+
+
+
+//=====================================================
+// Button State
+//=====================================================
+
+bool buttonPressed = false;
+
+bool powerAdjustMode = false;
+
+unsigned long pressStart = 0;
+
+
+
+//=====================================================
+// Timing
+//=====================================================
+
+const unsigned long LONG_PRESS_MS = 1000;
+const unsigned long FACTORY_RESET_MS = 10000;
+
+
+
+//=====================================================
+// Settings Save
+//=====================================================
+
+bool settingsDirty = false;
+
+unsigned long lastChangeTime = 0;
+
+
+
+//=====================================================
+// Register Buffer
+//=====================================================
+
+uint32_t regs[6];
+//=====================================================
+// SPI Register Write
+//=====================================================
+
+void writeRegister(uint32_t value) {
+  digitalWrite(LE_PIN, LOW);
+
+  SPI.transfer((value >> 24) & 0xFF);
+  SPI.transfer((value >> 16) & 0xFF);
+  SPI.transfer((value >> 8) & 0xFF);
+  SPI.transfer(value & 0xFF);
+
+  digitalWrite(LE_PIN, HIGH);
+  delayMicroseconds(20);
+
+  digitalWrite(LE_PIN, LOW);
+  delayMicroseconds(20);
+}
+
+
+
+//=====================================================
+// Power Level Text
+//=====================================================
+
+const char* powerText(int8_t level) {
+  switch (level) {
+    case 0:
+      return "OFF";
+
+    case 1:
+      return "-1.1dBm";
+
+    case 2:
+      return "+1.5dBm";
+
+    case 3:
+      return "+4.4dBm";
+
+    default:
+      return "+7.5dBm";
+  }
+}
+
+
+
+//=====================================================
+// Encoder Decoder
+//
+// State-machine decoder.
+//
+// Using the same robust decoder that worked
+// in the preset controller.
+//
+// Accumulator = 8
+// gives roughly 2 detents per action.
+//=====================================================
+
+int8_t readEncoder() {
+  static uint8_t oldState = 0;
+
+  uint8_t newState = 0;
+
+  if (digitalRead(ENC_CLK))
+    newState |= 1;
+
+  if (digitalRead(ENC_DT))
+    newState |= 2;
+
+  uint8_t transition =
+    (oldState << 2) | newState;
+
+  oldState = newState;
+
+  switch (transition) {
+    case 0b0010:
+    case 0b1011:
+    case 0b1101:
+    case 0b0100:
+      return -1;
+
+    case 0b0001:
+    case 0b0111:
+    case 0b1110:
+    case 0b1000:
+      return 1;
+  }
+
+  return 0;
+}
+
+
+
+//=====================================================
+// Save Settings
+//=====================================================
+
+void saveSettings() {
+  prefs.putULong64(
+    "freq",
+    currentFrequency);
+
+  prefs.putUChar(
+    "step",
+    stepIndex);
+
+  prefs.putChar(
+    "power",
+    outputMode);
+
+  Serial.println(
+    "Settings Saved");
+}
+
+
+
+//=====================================================
+// Load Settings
+//=====================================================
+
+void loadSettings() {
+  currentFrequency =
+    prefs.getULong64(
+      "freq",
+      DEFAULT_FREQ);
+
+  stepIndex =
+    prefs.getUChar(
+      "step",
+      2);
+
+  outputMode =
+    prefs.getChar(
+      "power",
+      4);
+
+  if (currentFrequency < MIN_FREQ || currentFrequency > MAX_FREQ) {
+    currentFrequency =
+      DEFAULT_FREQ;
+  }
+
+  if (stepIndex >= TOTAL_STEPS) {
+    stepIndex = 2;
+  }
+
+  if (outputMode < 0 || outputMode > 4) {
+    outputMode = 4;
+  }
+}
+
+
+
+//=====================================================
+// Apply Output Mode
+//
+// 0 = OFF
+// 1 = -1.1 dBm
+// 2 = +1.5 dBm
+// 3 = +4.4 dBm
+// 4 = +7.5 dBm
+//=====================================================
+
+void applyOutputMode() {
+  if (outputMode == 0) {
+    adf.setRfOutputEnable(0);
+  } else {
+    adf.setRfOutputEnable(1);
+
+    adf.setOutputPower(
+      outputMode - 1);
+  }
+}
+
+
+
+//=====================================================
+// Program Frequency
+//=====================================================
+
+void setFrequency() {
+  applyOutputMode();
+
+  if (!adf.calculateRegisters(
+        currentFrequency,
+        regs)) {
+    Serial.println(
+      "Frequency Calculation Failed");
+
+    return;
+  }
+
+  for (int i = 5; i >= 0; i--) {
+    writeRegister(regs[i]);
+  }
+
+  Serial.print("Freq = ");
+  Serial.println(currentFrequency);
+
+  Serial.print("Step = ");
+  Serial.println(stepText[stepIndex]);
+
+  Serial.print("Power = ");
+  Serial.println(powerText(outputMode));
+}
+
+
+
+//=====================================================
+// Mark Settings Dirty
+//
+// Prevents excessive flash writes.
+// Settings save 1 second after
+// last user action.
+//=====================================================
+
+void settingsChanged() {
+  settingsDirty = true;
+  lastChangeTime = millis();
+}
+//=====================================================
+// Frequency Formatting
+//
+// Converts:
+//
+// 2304253735 Hz
+//
+// into:
+//
+// 2304.253735
+//=====================================================
+
+void formatFrequency(
+  char* outBuffer) {
+  uint64_t mhz =
+    currentFrequency / 1000000ULL;
+
+  uint64_t frac =
+    currentFrequency % 1000000ULL;
+
+  sprintf(
+    outBuffer,
+    "%llu.%06llu",
+    mhz,
+    frac);
+}
+
+
+
+//=====================================================
+// OLED Display
+//=====================================================
+
+void updateDisplay() 
+ {
+  bool locked =
+    digitalRead(MUXOUT_PIN);
+
+  char freqString[20];
+
+  formatFrequency(freqString);
+
+  display.clearDisplay();
+
+  display.setTextColor(
+    SSD1306_WHITE);
+
+  //--------------------------------------------------
+  // Frequency Line
+  //--------------------------------------------------
+
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+
+  display.print(freqString);
+
+  //--------------------------------------------------
+  // Lock Status
+  //--------------------------------------------------
+
+  display.setTextSize(1);
+
+
+
+  //--------------------------------------------------
+  // Step Size
+  //--------------------------------------------------
+
+  display.setTextSize(2);
+
+  display.setCursor(0, 24);
+
+  display.print(
+    stepText[stepIndex]);
+
+  //--------------------------------------------------
+  // Output Power
+  //--------------------------------------------------
+
+  display.setTextSize(2);
+
+  display.setCursor(0, 48);
+
+  display.print(powerText(outputMode));
+
+  display.setTextSize(1);
+
+  display.setCursor(104, 54);
+
+  display.print(locked ? "L" : "U");
+
+  if (locked) {
+    display.fillCircle(124, 58, 3, SSD1306_WHITE);
+  } else {
+    display.drawCircle(124, 58, 3, SSD1306_WHITE);
+  }
+  display.display();
+
+}   // closes updateDisplay()
+
+
+  //=====================================================
+  // Boot Screen
+  //=====================================================
+
+  void showBootScreen() 
+   {
+    display.clearDisplay();
+
+    display.setTextSize(2);
+
+    display.setCursor(0, 0);
+    display.println("ADF4351");
+
+    display.setTextSize(1);
+
+    display.setCursor(0, 32);
+    display.println("VFO");
+
+    display.setCursor(0, 48);
+    display.println("Starting...");
+
+    display.display();
+
+    delay(1000);
+  
+ }
+
+
+  //=====================================================
+  // Power Adjust Screen
+  //
+  // Shown while button is held
+  // and encoder is controlling
+  // RF output level.
+  //
+  // Example:
+  //
+  // POWER OUT
+  //
+  // 2304.253735
+  //
+  // +7.5dBm
+  //=====================================================
+
+  void updatePowerAdjustDisplay() {
+    bool locked =
+      digitalRead(MUXOUT_PIN);
+
+    char freqString[20];
+
+    formatFrequency(freqString);
+
+    display.clearDisplay();
+
+    display.setTextColor(
+      SSD1306_WHITE);
+
+    //--------------------------------------------------
+    // Title
+    //--------------------------------------------------
+
+    display.setTextSize(1);
+
+    display.setCursor(0, 0);
+
+    display.print("POWER OUT");
+
+    display.setCursor(104, 0);
+
+    display.print(
+      locked ? "L" : "U");
+
+    if (locked) {
+      display.fillCircle(124, 4, 3, SSD1306_WHITE);
+    } else {
+      display.drawCircle(124, 4, 3, SSD1306_WHITE);
+    }
+
+    //--------------------------------------------------
+    // Frequency
+    //--------------------------------------------------
+
+    display.setTextSize(1);
+
+    display.setCursor(0, 22);
+
+    display.print(freqString);
+
+    //--------------------------------------------------
+    // Power
+    //--------------------------------------------------
+
+    display.setTextSize(2);
+
+    display.setCursor(0, 42);
+
+    display.print(
+      powerText(outputMode));
+
+    display.display();
+  }
+  //=====================================================
+  // Setup
+  //=====================================================
+
+  void setup() {
+    //--------------------------------------------------
+    // Serial
+    //--------------------------------------------------
+
+    Serial.begin(115200);
+
+    Serial.println();
+    Serial.println("ADF4351 VFO Starting");
+
+
+
+    //--------------------------------------------------
+    // Preferences
+    //--------------------------------------------------
+
+    prefs.begin(
+      "adf4351vfo",
+      false);
+
+
+
+    //--------------------------------------------------
+    // GPIO
+    //--------------------------------------------------
+
+    pinMode(
+      LE_PIN,
+      OUTPUT);
+
+    digitalWrite(
+      LE_PIN,
+      LOW);
+
+    pinMode(
+      MUXOUT_PIN,
+      INPUT);
+
+
+
+    //--------------------------------------------------
+    // Encoder
+    //--------------------------------------------------
+
+    pinMode(
+      ENC_CLK,
+      INPUT_PULLUP);
+
+    pinMode(
+      ENC_DT,
+      INPUT_PULLUP);
+
+    pinMode(
+      ENC_SW,
+      INPUT_PULLUP);
+
+
+
+    //--------------------------------------------------
+    // SPI
+    //--------------------------------------------------
+
+    SPI.begin(
+      CLK_PIN,
+      -1,
+      DATA_PIN,
+      -1);
+
+
+
+    //--------------------------------------------------
+    // I2C
+    //--------------------------------------------------
+
+    Wire.begin(
+      21,
+      22);
+
+
+
+    //--------------------------------------------------
+    // OLED
+    //--------------------------------------------------
+
+    if (!display.begin(
+          SSD1306_SWITCHCAPVCC,
+          0x3C)) {
+      Serial.println(
+        "OLED FAILED");
+
+      while (1)
+        ;
+    }
+
+    showBootScreen();
+
+
+
+    //--------------------------------------------------
+    // Configure ADF4351
+    //--------------------------------------------------
+
+    adf.setRefFreqHz(
+      10000000);
+
+    adf.setMuxout(
+      6);  // Digital Lock Detect
+
+    adf.setMtld(
+      1);  // Mute Till Lock
+
+    adf.setRfOutputEnable(
+      1);
+
+    adf.setOutputPower(
+      3);
+
+
+
+    //--------------------------------------------------
+    // Restore Settings
+    //--------------------------------------------------
+
+    loadSettings();
+
+
+
+    //--------------------------------------------------
+    // Program Frequency
+    //--------------------------------------------------
+
+    setFrequency();
+
+
+
+    //--------------------------------------------------
+    // Initial Display
+    //--------------------------------------------------
+
+    updateDisplay();
+
+
+
+    //--------------------------------------------------
+    // Debug Output
+    //--------------------------------------------------
+
+    Serial.print(
+      "Frequency=");
+
+    Serial.println(
+      currentFrequency);
+
+    Serial.print(
+      "Step=");
+
+    Serial.println(
+      stepText[stepIndex]);
+
+    Serial.print(
+      "Output=");
+
+    Serial.println(
+      powerText(outputMode));
+
+    Serial.println(
+      "READY");
+  }
+  //=====================================================
+  // Main Loop
+  //=====================================================
+
+  void loop() {
+    //--------------------------------------------------
+    // Read Encoder
+    //--------------------------------------------------
+
+    int8_t move = readEncoder();
+
+    if (move != 0) {
+      encoderAccum += move;
+
+      //------------------------------------------------
+      // Roughly 2 Detents Per Action
+      //------------------------------------------------
+
+      if (encoderAccum >= 8) {
+        encoderAccum = 0;
+
+        //------------------------------------------------
+        // Power Adjust Mode
+        //------------------------------------------------
+
+        if (powerAdjustMode) {
+          outputMode++;
+
+          if (outputMode > 4) {
+            outputMode = 0;
+          }
+
+          applyOutputMode();
+
+          setFrequency();
+
+          updatePowerAdjustDisplay();
+
+          settingsChanged();
+        }
+
+        //------------------------------------------------
+        // Frequency Tune Mode
+        //------------------------------------------------
+
+        else {
+          currentFrequency +=
+            stepTable[stepIndex];
+
+          //------------------------------------------------
+          // Wrap Around
+          //------------------------------------------------
+
+          if (currentFrequency > MAX_FREQ) {
+            currentFrequency =
+              MIN_FREQ;
+          }
+
+          setFrequency();
+
+          updateDisplay();
+
+          settingsChanged();
+        }
+      }
+
+      //------------------------------------------------
+      // Counter Clockwise
+      //------------------------------------------------
+
+      if (encoderAccum <= -8) {
+        encoderAccum = 0;
+
+        //------------------------------------------------
+        // Power Adjust Mode
+        //------------------------------------------------
+
+        if (powerAdjustMode) {
+          outputMode--;
+
+          if (outputMode < 0) {
+            outputMode = 4;
+          }
+
+          applyOutputMode();
+
+          setFrequency();
+
+          updatePowerAdjustDisplay();
+
+          settingsChanged();
+        }
+
+        //------------------------------------------------
+        // Frequency Tune Mode
+        //------------------------------------------------
+
+        else {
+          if (currentFrequency <= MIN_FREQ) {
+            currentFrequency =
+              MAX_FREQ;
+          } else {
+            currentFrequency -=
+              stepTable[stepIndex];
+          }
+
+          setFrequency();
+
+          updateDisplay();
+
+          settingsChanged();
+        }
+      }
+    }
+
+    //--------------------------------------------------
+    // Push Button
+    //--------------------------------------------------
+
+    bool button =
+      (digitalRead(ENC_SW) == LOW);
+
+    //--------------------------------------------------
+    // Button Pressed
+    //--------------------------------------------------
+
+    if (button && !buttonPressed) {
+      buttonPressed = true;
+
+      powerAdjustMode = false;
+
+      pressStart = millis();
+    }
+
+    //--------------------------------------------------
+    // Enter Power Adjust Mode
+    //--------------------------------------------------
+
+    if (buttonPressed && button && !powerAdjustMode && (millis() - pressStart >= LONG_PRESS_MS)) {
+      powerAdjustMode = true;
+
+      updatePowerAdjustDisplay();
+    }
+
+    //--------------------------------------------------
+    // Factory Reset
+    //--------------------------------------------------
+
+    if (buttonPressed && button && (millis() - pressStart >= FACTORY_RESET_MS)) {
+      prefs.clear();
+
+      currentFrequency =
+        DEFAULT_FREQ;
+
+      stepIndex = 2;
+
+      outputMode = 4;
+
+      setFrequency();
+
+      updateDisplay();
+
+      Serial.println(
+        "FACTORY RESET");
+
+      delay(1000);
+
+      ESP.restart();
+    }
+
+    //--------------------------------------------------
+    // Button Released
+    //--------------------------------------------------
+
+    if (!button && buttonPressed) {
+      //------------------------------------------------
+      // Short Press
+      // Change Tuning Step
+      //------------------------------------------------
+
+      if (!powerAdjustMode && (millis() - pressStart < LONG_PRESS_MS)) {
+        stepIndex++;
+
+        if (stepIndex >= TOTAL_STEPS) {
+          stepIndex = 0;
+        }
+
+        updateDisplay();
+
+        settingsChanged();
+
+        Serial.print(
+          "Step = ");
+
+        Serial.println(
+          stepText[stepIndex]);
+      }
+
+      //------------------------------------------------
+      // Exit Power Adjust Mode
+      //------------------------------------------------
+
+      if (powerAdjustMode) {
+        powerAdjustMode = false;
+
+        updateDisplay();
+      }
+
+      buttonPressed = false;
+    }
+
+    //--------------------------------------------------
+    // Delayed Save
+    //--------------------------------------------------
+
+    if (settingsDirty && (millis() - lastChangeTime > 1000)) {
+      saveSettings();
+
+      settingsDirty = false;
+    }
+
+    //--------------------------------------------------
+    // Refresh Lock Status
+    //--------------------------------------------------
+
+    static unsigned long lastRefresh = 0;
+
+    if ((millis() - lastRefresh) > 250) {
+      lastRefresh = millis();
+
+      if (powerAdjustMode) {
+        updatePowerAdjustDisplay();
+      } else {
+        updateDisplay();
+      }
+    }
+
+    delay(2);
+  }
